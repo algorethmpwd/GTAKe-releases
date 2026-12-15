@@ -1,0 +1,129 @@
+name: Build GTAKe installer (public releases repo)
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag, for example v0.3.0"
+        required: true
+        default: "v0.3.0"
+      source_ref:
+        description: "Private source branch or tag to build"
+        required: true
+        default: "main"
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+concurrency:
+  group: gtake-release-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+env:
+  VERSION_TAG: ${{ inputs.version || github.ref_name }}
+  SOURCE_REF: ${{ inputs.source_ref || 'main' }}
+jobs:
+  lint:
+    name: Lint and headless tests (private source)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out private GTAKe source
+        uses: actions/checkout@v4
+        with:
+          repository: algorethmpwd/GTAKe
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: source
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check preview JS syntax
+        working-directory: source
+        run: |
+          for f in preview/*.js; do cp "$f" "$f.mjs"; node --check "$f.mjs"; done
+          python3 -c "import re,pathlib; html=pathlib.Path('preview/index.html').read_text(); m=re.search(r'<script type=\"module\">(.*?)</script>', html, re.S); pathlib.Path('/tmp/index-module.mjs').write_text(m.group(1))"
+          node --check /tmp/index-module.mjs
+      - name: Run headless test suite
+        working-directory: source
+        run: bash tests/run-headless.sh
+      - name: Check no CDN imports remain in preview
+        working-directory: source
+        run: |
+          if grep -rn "cdn.jsdelivr\|unpkg.com" preview/; then echo "ERROR: CDN import still present in preview/"; exit 1; fi
+          echo "OK: no CDN imports in preview/"
+      - name: Check version matches the release tag
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          want="${VERSION_TAG#v}"
+          conf=$(python3 -c "import json; print(json.load(open('tauri-app/src-tauri/tauri.conf.json'))['version'])")
+          if [ "$want" != "$conf" ]; then echo "ERROR: version mismatch"; exit 1; fi
+  build-windows:
+    name: Build signed Windows installer
+    runs-on: windows-latest
+    needs: lint
+    steps:
+      - name: Check out private GTAKe source
+        uses: actions/checkout@v4
+        with:
+          repository: algorethmpwd/GTAKe
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: source
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Stage playable files
+        working-directory: source
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File tauri-app\stage-playable.ps1
+          if (-not (Test-Path gtake-dist\preview\index.html)) { throw "staged preview/index.html missing" }
+          if (-not (Test-Path "gtake-dist\assets\Nairobi_CBD-c7d9345b\Nairobi_CBD.glb")) { throw "staged Nairobi CBD GLB missing" }
+          $glb = Get-Item "gtake-dist\assets\Nairobi_CBD-c7d9345b\Nairobi_CBD.glb"
+          if ($glb.Length -lt 10000000) { throw "staged CBD GLB too small" }
+      - name: Build Tauri app signed
+        working-directory: source/tauri-app/src-tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then echo "ERROR: signing secret missing"; exit 1; fi
+          cargo tauri build --config '{"bundle":{"createUpdaterArtifacts":true}}'
+      - name: Generate updater manifest latest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=source/tauri-app/src-tauri/target/release/bundle/nsis
+          ls -la "$bundle"
+          sig_file=$(ls "$bundle"/*.sig)
+          exe_file=$(basename "$(ls "$bundle"/*-setup.exe)")
+          version="${VERSION_TAG#v}"
+          signature=$(cat "$sig_file")
+          pub_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          mkdir -p dist-release
+          cp "$bundle"/*-setup.exe dist-release/
+          cp "$sig_file" dist-release/
+          python3 -c "import json,os; json.dump({'version':os.environ['VERSION_TAG'].lstrip('v'),'notes':'GTAKe auto-update release','pub_date':'$pub_date','platforms':{'windows-x86_64':{'signature':open('$sig_file').read(),'url':'https://github.com/algorethmpwd/GTAKe-releases/releases/download/'+os.environ['VERSION_TAG']+'/$exe_file'}}}, open('dist-release/latest.json','w'), indent=2)"
+          ls -la dist-release
+      - name: Create Release in GTAKe-releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.VERSION_TAG }}
+          name: GTAKe ${{ env.VERSION_TAG }}
+          files: |
+            dist-release/*.exe
+            dist-release/latest.json
+            dist-release/*.sig
+          prerelease: false
+          body: |
+            GTAKe Windows installer. Download setup.exe, run it, play offline. WebView2 embedded, nothing extra to download. Install this signed build once by hand, after that the game updates itself in place.
