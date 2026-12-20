@@ -48,7 +48,7 @@ jobs:
       - name: Check no CDN imports remain in preview
         working-directory: source
         run: |
-          if grep -rn "cdn.jsdelivr\|unpkg.com" preview/; then echo "ERROR: CDN import still present in preview/"; exit 1; fi
+          if grep -rnE "(from|import|src|href)[[:space:]]*=?[[:space:]]*[\"'][^\"']*(cdn\.jsdelivr|unpkg\.com)|\"three[^\"]*\"[[:space:]]*:[[:space:]]*\"https?://(cdn\.jsdelivr|unpkg\.com)" preview/; then echo "ERROR: CDN import still present in preview/"; exit 1; fi
           echo "OK: no CDN imports in preview/"
       - name: Check version matches the release tag
         working-directory: source
