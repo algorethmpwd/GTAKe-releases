@@ -77,7 +77,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.94.0"
+          toolchain: "stable"
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
       - name: Stage playable files
