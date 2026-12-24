@@ -20,6 +20,7 @@ concurrency:
 env:
   VERSION_TAG: ${{ inputs.version || github.ref_name }}
   SOURCE_REF: ${{ inputs.source_ref || 'main' }}
+  CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
 jobs:
   lint:
     name: Lint and headless tests (private source)
