@@ -128,6 +128,21 @@ jobs:
           test -f "$glb"
           size=$(stat -f%z "$glb" 2>/dev/null || stat -c%s "$glb")
           if [ "$size" -lt 10000000 ]; then echo "ERROR: staged CBD GLB too small"; exit 1; fi
+      - name: Add macOS Rust targets
+        if: runner.os == 'macOS'
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - name: Create icon.icns for Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import struct, pathlib
+          src = pathlib.Path('source/tauri-app/src-tauri/icons/icon.png')
+          dst = src.with_name('icon.icns')
+          if not dst.exists():
+              png = src.read_bytes()
+              dst.write_bytes(b'icns' + struct.pack('>I', len(png) + 16) + b'ic10' + struct.pack('>I', len(png) + 8) + png)
+          PY
       - name: Generate macOS icon.icns if missing
         if: runner.os == 'macOS'
         shell: bash
