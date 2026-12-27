@@ -49,7 +49,7 @@ jobs:
       - name: Check no CDN imports remain in preview
         working-directory: source
         run: |
-          if grep -rnE "(from|import|src|href)[[:space:]]*=?[[:space:]]*[\"'][^\"']*(cdn\.jsdelivr|unpkg\.com)|\"three[^\"]*\"[[:space:]]*:[[:space:]]*\"https?://(cdn\.jsdelivr|unpkg\.com)" preview/; then echo "ERROR: CDN import still present in preview/"; exit 1; fi
+          if grep -rnE "(from|import|src|href)[[:space:]]*=?[[:space:]]*[\"'][^\"']*(cdn\.jsdelivr|unpkg\.com)|\"three[^\"]*\"[[:space:]]*:[[:space:]]*\"https?://(cdn\.jsdelivr|unpkg\.com)\"" preview/; then echo "ERROR: CDN import still present in preview/"; exit 1; fi
           echo "OK: no CDN imports in preview/"
       - name: Check version matches the release tag
         working-directory: source
@@ -59,10 +59,29 @@ jobs:
           want="${VERSION_TAG#v}"
           conf=$(python3 -c "import json; print(json.load(open('tauri-app/src-tauri/tauri.conf.json'))['version'])")
           if [ "$want" != "$conf" ]; then echo "ERROR: version mismatch"; exit 1; fi
-  build-windows:
-    name: Build signed Windows installer
-    runs-on: windows-latest
+  build:
+    name: Build ${{ matrix.label }}
     needs: lint
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows installer
+            os: windows-latest
+            platform: windows-x86_64
+            bundles: nsis
+            tauri_args: ""
+          - label: macOS universal dmg (unsigned)
+            os: macos-latest
+            platform: darwin-universal
+            bundles: app,dmg
+            tauri_args: "--target universal-apple-darwin"
+          - label: Linux AppImage and deb
+            os: ubuntu-22.04
+            platform: linux-x86_64
+            bundles: appimage,deb
+            tauri_args: ""
     steps:
       - name: Check out private GTAKe source
         uses: actions/checkout@v4
@@ -75,13 +94,20 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "stable"
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
-      - name: Stage playable files
+      - name: Stage playable files (Windows)
+        if: runner.os == 'Windows'
         working-directory: source
         shell: powershell
         run: |
@@ -90,41 +116,140 @@ jobs:
           if (-not (Test-Path "gtake-dist\assets\Nairobi_CBD-c7d9345b\Nairobi_CBD.glb")) { throw "staged Nairobi CBD GLB missing" }
           $glb = Get-Item "gtake-dist\assets\Nairobi_CBD-c7d9345b\Nairobi_CBD.glb"
           if ($glb.Length -lt 10000000) { throw "staged CBD GLB too small" }
+      - name: Stage playable files (macOS and Linux)
+        if: runner.os != 'Windows'
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tauri-app/stage-playable.sh
+          test -f gtake-dist/preview/index.html
+          glb=gtake-dist/assets/Nairobi_CBD-c7d9345b/Nairobi_CBD.glb
+          test -f "$glb"
+          size=$(stat -f%z "$glb" 2>/dev/null || stat -c%s "$glb")
+          if [ "$size" -lt 10000000 ]; then echo "ERROR: staged CBD GLB too small"; exit 1; fi
+      - name: Generate macOS icon.icns if missing
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          icons=source/tauri-app/src-tauri/icons
+          if [ ! -f "$icons/icon.icns" ]; then
+            mkdir -p /tmp/GTAKe.iconset
+            for size in 16 32 128 256 512; do
+              sips -z $size $size "$icons/icon.png" --out "/tmp/GTAKe.iconset/icon_${size}x${size}.png" >/dev/null
+              double=$((size * 2))
+              sips -z $double $double "$icons/icon.png" --out "/tmp/GTAKe.iconset/icon_${size}x${size}@2x.png" >/dev/null
+            done
+            iconutil -c icns /tmp/GTAKe.iconset -o "$icons/icon.icns"
+          fi
+          test -s "$icons/icon.icns"
       - name: Build Tauri app signed
         working-directory: source/tauri-app/src-tauri
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Free ad-hoc signing only. Real Developer ID signing and
+          # notarization need a paid Apple Developer account, so macOS
+          # Gatekeeper will warn on first open (right-click, Open).
+          APPLE_SIGNING_IDENTITY: "-"
         shell: bash
         run: |
           set -euo pipefail
           if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then echo "ERROR: signing secret missing"; exit 1; fi
-          cargo tauri build --config '{"bundle":{"createUpdaterArtifacts":true}}'
-      - name: Generate updater manifest latest.json
+          cargo tauri build --bundles ${{ matrix.bundles }} ${{ matrix.tauri_args }} --config '{"bundle":{"createUpdaterArtifacts":true}}'
+      - name: Collect release files with fixed names
         shell: bash
         run: |
           set -euo pipefail
-          bundle=source/tauri-app/src-tauri/target/release/bundle/nsis
-          ls -la "$bundle"
-          sig_file=$(ls "$bundle"/*.sig)
-          exe_file=$(basename "$(ls "$bundle"/*-setup.exe)")
           version="${VERSION_TAG#v}"
-          signature=$(cat "$sig_file")
-          pub_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           mkdir -p dist-release
-          cp "$bundle"/*-setup.exe dist-release/
-          cp "$sig_file" dist-release/
-          python3 -c "import json,os; json.dump({'version':os.environ['VERSION_TAG'].lstrip('v'),'notes':'GTAKe auto-update release','pub_date':'$pub_date','platforms':{'windows-x86_64':{'signature':open('$sig_file').read(),'url':'https://github.com/algorethmpwd/GTAKe-releases/releases/download/'+os.environ['VERSION_TAG']+'/$exe_file'}}}, open('dist-release/latest.json','w'), indent=2)"
+          find source/tauri-app/src-tauri/target -path '*/bundle/*' -type f | sort
+          case "${{ matrix.platform }}" in
+            windows-x86_64)
+              cp source/tauri-app/src-tauri/target/release/bundle/nsis/*-setup.exe "dist-release/GTAKe_${version}_x64-setup.exe"
+              cp source/tauri-app/src-tauri/target/release/bundle/nsis/*.sig "dist-release/GTAKe_${version}_x64-setup.exe.sig"
+              ;;
+            darwin-universal)
+              base=source/tauri-app/src-tauri/target/universal-apple-darwin/release/bundle
+              cp "$base"/dmg/*.dmg "dist-release/GTAKe_${version}_universal.dmg"
+              cp "$base"/macos/*.app.tar.gz "dist-release/GTAKe_${version}_universal.app.tar.gz"
+              cp "$base"/macos/*.app.tar.gz.sig "dist-release/GTAKe_${version}_universal.app.tar.gz.sig"
+              ;;
+            linux-x86_64)
+              base=source/tauri-app/src-tauri/target/release/bundle
+              cp "$base"/appimage/*.AppImage "dist-release/GTAKe_${version}_amd64.AppImage"
+              cp "$base"/appimage/*.AppImage.sig "dist-release/GTAKe_${version}_amd64.AppImage.sig"
+              cp "$base"/deb/*.deb "dist-release/GTAKe_${version}_amd64.deb"
+              ;;
+          esac
           ls -la dist-release
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtake-${{ matrix.platform }}
+          path: dist-release/*
+          if-no-files-found: error
+  release:
+    name: Publish release with all platforms
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform builds
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate updater manifest latest.json for all platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -la artifacts
+          python3 - <<'PY'
+          import json, os, datetime, pathlib
+          tag = os.environ["VERSION_TAG"]
+          version = tag.lstrip("v")
+          base = f"https://github.com/algorethmpwd/GTAKe-releases/releases/download/{tag}/"
+          def entry(name):
+              sig = pathlib.Path("artifacts", name + ".sig").read_text()
+              return {"signature": sig, "url": base + name}
+          platforms = {
+              "windows-x86_64": entry(f"GTAKe_{version}_x64-setup.exe"),
+              "darwin-universal": entry(f"GTAKe_{version}_universal.app.tar.gz"),
+              "darwin-aarch64": entry(f"GTAKe_{version}_universal.app.tar.gz"),
+              "darwin-x86_64": entry(f"GTAKe_{version}_universal.app.tar.gz"),
+              "linux-x86_64": entry(f"GTAKe_{version}_amd64.AppImage"),
+          }
+          manifest = {
+              "version": version,
+              "notes": "GTAKe auto-update release",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+          pathlib.Path("artifacts/latest.json").write_text(json.dumps(manifest, indent=2))
+          print(json.dumps(manifest, indent=2))
+          PY
       - name: Create Release in GTAKe-releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.VERSION_TAG }}
           name: GTAKe ${{ env.VERSION_TAG }}
           files: |
-            dist-release/*.exe
-            dist-release/latest.json
-            dist-release/*.sig
+            artifacts/GTAKe_*_x64-setup.exe
+            artifacts/GTAKe_*_x64-setup.exe.sig
+            artifacts/GTAKe_*_universal.dmg
+            artifacts/GTAKe_*_universal.app.tar.gz
+            artifacts/GTAKe_*_universal.app.tar.gz.sig
+            artifacts/GTAKe_*_amd64.AppImage
+            artifacts/GTAKe_*_amd64.AppImage.sig
+            artifacts/GTAKe_*_amd64.deb
+            artifacts/latest.json
           prerelease: false
           body: |
-            GTAKe Windows installer. Download setup.exe, run it, play offline. WebView2 embedded, nothing extra to download. Install this signed build once by hand, after that the game updates itself in place.
+            GTAKe free open-world Nairobi.
+
+            Windows: download setup.exe, run it, play offline. WebView2 embedded, nothing extra to download.
+            macOS: download the universal .dmg (Intel and Apple Silicon), drag GTAKe to Applications. First open: right-click the app and choose Open, because this free build is not notarized by Apple.
+            Linux: download the .AppImage, make it executable (chmod +x) and run it, or install the .deb on Debian/Ubuntu.
+
+            Install once by hand, after that the game patches and updates itself in place on every platform.
