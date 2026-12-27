@@ -130,7 +130,7 @@ jobs:
           if [ "$size" -lt 10000000 ]; then echo "ERROR: staged CBD GLB too small"; exit 1; fi
       - name: Add macOS Rust targets
         if: runner.os == 'macOS'
-        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+        run: rustup target add --toolchain 1.94.0 x86_64-apple-darwin aarch64-apple-darwin
       - name: Create icon.icns for Linux
         if: runner.os == 'Linux'
         shell: bash
