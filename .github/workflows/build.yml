@@ -72,7 +72,7 @@ jobs:
             platform: windows-x86_64
             bundles: nsis
             tauri_args: ""
-          - label: macOS universal dmg (unsigned)
+          - label: macOS universal dmg and pkg (unsigned)
             os: macos-latest
             platform: darwin-universal
             bundles: app,dmg
@@ -173,6 +173,16 @@ jobs:
           set -euo pipefail
           if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then echo "ERROR: signing secret missing"; exit 1; fi
           cargo tauri build --bundles ${{ matrix.bundles }} ${{ matrix.tauri_args }} --config '{"bundle":{"createUpdaterArtifacts":true}}'
+      - name: Make macOS pkg installer (free, unsigned)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${VERSION_TAG#v}"
+          base=source/tauri-app/src-tauri/target/universal-apple-darwin/release/bundle
+          app=$(find "$base/macos" -maxdepth 1 -name '*.app' | head -1)
+          test -n "$app"
+          bash source/tauri-app/make-macos-pkg.sh "$app" "$version" "$base/pkg/GTAKe_${version}_universal.pkg"
       - name: Collect release files with fixed names
         shell: bash
         run: |
@@ -188,6 +198,7 @@ jobs:
             darwin-universal)
               base=source/tauri-app/src-tauri/target/universal-apple-darwin/release/bundle
               cp "$base"/dmg/*.dmg "dist-release/GTAKe_${version}_universal.dmg"
+              cp "$base"/pkg/*.pkg "dist-release/GTAKe_${version}_universal.pkg"
               cp "$base"/macos/*.app.tar.gz "dist-release/GTAKe_${version}_universal.app.tar.gz"
               cp "$base"/macos/*.app.tar.gz.sig "dist-release/GTAKe_${version}_universal.app.tar.gz.sig"
               ;;
@@ -253,6 +264,7 @@ jobs:
             artifacts/GTAKe_*_x64-setup.exe
             artifacts/GTAKe_*_x64-setup.exe.sig
             artifacts/GTAKe_*_universal.dmg
+            artifacts/GTAKe_*_universal.pkg
             artifacts/GTAKe_*_universal.app.tar.gz
             artifacts/GTAKe_*_universal.app.tar.gz.sig
             artifacts/GTAKe_*_amd64.AppImage
@@ -264,7 +276,7 @@ jobs:
             GTAKe free open-world Nairobi.
 
             Windows: download setup.exe, run it, play offline. WebView2 embedded, nothing extra to download.
-            macOS: download the universal .dmg (Intel and Apple Silicon), drag GTAKe to Applications. First open: right-click the app and choose Open, because this free build is not notarized by Apple.
+            macOS: download the universal .dmg (Intel and Apple Silicon) and drag GTAKe to Applications, or download the universal .pkg installer and run it. First open: right-click the app or the .pkg and choose Open, because this free build is not notarized by Apple.
             Linux: download the .AppImage, make it executable (chmod +x) and run it, or install the .deb on Debian/Ubuntu.
 
             Install once by hand, after that the game patches and updates itself in place on every platform.
